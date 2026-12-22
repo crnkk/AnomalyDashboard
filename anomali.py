@@ -9,12 +9,15 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import ingest  # noqa: E402
-import registry  # noqa: E402
+import ingest  
+import registry  
+import drift  
+import i18n  
+import altair as alt  
 
 # ── Sayfa ayarları ──────────────────────────────────────────────
 st.set_page_config(
-    page_title="Anomali Tespit",
+    page_title=i18n.t("page_title", st.session_state.get("lang", "tr")),
     page_icon="🛡️",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -37,47 +40,27 @@ st.markdown("""
     border-radius: 12px;
     margin-bottom: 20px;
 }
-.warn-box {
-    background: #a17b00;
-    border-left: 4px solid #F9A825;
-    padding: 12px 16px;
-    border-radius: 0 8px 8px 0;
-    margin: 8px 0;
-}
-.info-box {
-    background: #3b6787;
-    border-left: 4px solid #1565C0;
-    padding: 12px 16px;
-    border-radius: 0 8px 8px 0;
-    margin: 8px 0;
-}
-.success-box {
-    background: #36a83c;
-    border-left: 4px solid #2E7D32;
-    padding: 12px 16px;
-    border-radius: 0 8px 8px 0;
-    margin: 8px 0;
-}
-.danger-box {
-    background: #FFEBEE;
-    border-left: 4px solid #C62828;
-    padding: 12px 16px;
-    border-radius: 0 8px 8px 0;
-    margin: 8px 0;
-}
 </style>
 """, unsafe_allow_html=True)
 
+# ── Dil seçimi (sayfanın en üstü) ───────────────────────────────
+_, lang_col = st.columns([8, 1])
+LANG = lang_col.radio("Dil / Language", list(i18n.LANGS), format_func=i18n.LANGS.get,
+                      key="lang", horizontal=True, label_visibility="collapsed")
+
+def t(key, **kwargs):
+    return i18n.t(key, LANG, **kwargs)
+
 # ══════════════════════════════════════════════════════
-# SABİTLER
+# Constants
 # ══════════════════════════════════════════════════════
 DROP_COLS = {'Label', 'binary_label', 'multi_label', 'day'}
 
 # ══════════════════════════════════════════════════════
 # SIDEBAR
 # ══════════════════════════════════════════════════════
-MODE_UPLOAD = "⬆️ Dosya yükle (CSV / ZIP)"
-MODE_URL    = "🔗 Kaggle linki / URL"
+MODE_UPLOAD = "upload"
+MODE_URL    = "url"
 MAX_CSV     = 10    # aynı anda analize alınabilecek en fazla CSV
 RAM_FACTOR  = 15    # ölçüm: 885 MB CSV, üç aşama boyunca ~13,6 GB tepe bellek
 
@@ -97,7 +80,7 @@ def progress_bar(text):
             bar.progress(0.0, text=f"{text} {done / 1e6:,.0f} MB")
     return bar, update
 
-@st.cache_data(show_spinner="Dosyalar tanınıyor...")
+@st.cache_data(show_spinner=False)
 def detect_csvs(paths):
     """CSV dosyalarının hangi kayıtlı datasete ait olduğunu bulur (None = tanınmadı)."""
     first = Path(paths[0])
@@ -117,36 +100,39 @@ def reset_uploads():
     st.session_state['uploader_gen'] = st.session_state.get('uploader_gen', 0) + 1
     st.rerun()
 
+def localized_title(meta, fallback):
+    """Config'teki başlık: seçili dilde (title_en) varsa o, yoksa title."""
+    return meta.get(f'title_{LANG}') or meta.get('title', fallback)
+
 # Uygulama açılırken (oturum başına bir kez) eski ve fazla yüklemeleri temizle
 if 'uploads_cleaned' not in st.session_state:
     ingest.cleanup_uploads()
     st.session_state['uploads_cleaned'] = True
 
 with st.sidebar:
-    st.title("🛡️ Anomali Tespit")
-    st.caption("Veri hazırlama pipeline'ı")
+    st.title(t("app_title"))
+    st.caption(t("app_caption"))
     st.divider()
 
-    MODE = st.radio("Veri kaynağı", [MODE_UPLOAD, MODE_URL])
+    MODE = st.radio(t("source"), [MODE_UPLOAD, MODE_URL], format_func=lambda m: t(f"mode_{m}"), key="source_mode")
     csv_paths, MISSING, folders = [], [], []
 
     if MODE == MODE_UPLOAD:
         uploads = st.file_uploader(
-            f"CSV ya da ZIP dosyaları (en fazla {MAX_CSV})",
+            t("uploader", n=MAX_CSV),
             type=["csv", "zip"],
             accept_multiple_files=True,
             key=f"uploader_{st.session_state.get('uploader_gen', 0)}",
-            help="ZIP içindeki tüm CSV'ler açılır. Çok büyük veriler için "
-                 "'Kaggle linki / URL' seçeneği daha hızlıdır.",
+            help=t("uploader_help"),
         )
         uploads = uploads or []
         if len(uploads) > MAX_CSV:
-            st.error(f"En fazla {MAX_CSV} dosya yüklenebilir; ilk {MAX_CSV} dosya kullanılıyor.")
+            st.error(t("too_many_uploads", n=MAX_CSV))
             uploads = uploads[:MAX_CSV]
         ingested = st.session_state.setdefault('ingested', {})
         for up in uploads:
             if up.file_id not in ingested:
-                bar, update = progress_bar(f"{up.name} açılıyor:")
+                bar, update = progress_bar(t("opening", name=up.name))
                 try:
                     ingested[up.file_id] = str(ingest.ingest_file(up, up.name, progress=update))
                 except (ingest.IngestError, zipfile.BadZipFile) as e:
@@ -156,10 +142,10 @@ with st.sidebar:
                     bar.empty()
             folders.append(Path(ingested[up.file_id]))
     else:
-        url = st.text_input("Kaggle linki ya da dosya URL'si",
-                            placeholder="https://www.kaggle.com/datasets/sahip/dataset")
-        if st.button("⬇️ İndir", use_container_width=True, disabled=not url.strip()):
-            bar, update = progress_bar("İndiriliyor:")
+        url = st.text_input(t("url_input"),
+                            placeholder="https://www.kaggle.com/datasets/sahip/dataset", key="url_input")
+        if st.button(t("download"), use_container_width=True, disabled=not url.strip()):
+            bar, update = progress_bar(t("downloading"))
             try:
                 st.session_state['url_folder'] = (url.strip(), str(ingest.ingest_url(url, progress=update)))
             except ingest.IngestError as e:
@@ -181,14 +167,14 @@ with st.sidebar:
                 csv_paths.append(p)
 
     if csv_paths:
-        name, guessed_label = detect_csvs(tuple(str(p) for p in csv_paths))
+        with st.spinner(t("detecting")):
+            name, guessed_label = detect_csvs(tuple(str(p) for p in csv_paths))
         if name:
             DATASET, CFG = name, registry.load_dataset(name)
-            st.success(f"Tanınan dataset: **{CFG['title']}**")
+            st.success(t("dataset_recognized", title=CFG['title']))
         else:
             DATASET, CFG = '_bilinmeyen', registry.generic_config(guessed_label)
-            st.info(f"Dataset tanınmadı. Etiket sütunu: **{guessed_label}**. "
-                    "Kalıcı eşleme için `datasets/` altına bir .toml ekleyin.")
+            st.info(t("dataset_unknown", label=guessed_label))
     else:
         DATASET, CFG = '_bos', registry.generic_config('Label')
 
@@ -199,64 +185,58 @@ with st.sidebar:
     if csv_paths:
         names = [p.name for p in csv_paths]
         if len(names) > MAX_CSV:
-            st.warning(f"{len(names)} CSV bulundu; aynı anda en fazla {MAX_CSV} tanesi seçilebilir.")
+            st.warning(t("too_many_csv", n=len(names), max=MAX_CSV))
         selected = st.multiselect(
-            "CSV dosyaları",
+            t("csv_files"),
             names,
             default=names[:MAX_CSV],
             max_selections=MAX_CSV,
-            format_func=lambda f: file_meta(f).get('title', f),
-            help="Analize dahil edilecek dosyalar",
+            format_func=lambda f: localized_title(file_meta(f), f),
+            help=t("csv_files_help"),
+            key="csv_selected",
         )
         SOURCES = [p for p in csv_paths if p.name in selected]
 
         size = sum(p.stat().st_size for p in SOURCES)
         need = size * RAM_FACTOR
-        st.caption(f"Seçilen: {size / 1e6:,.0f} MB · işlerken gereken bellek ~{need / 1e9:,.1f} GB")
+        st.caption(t("selected_size", mb=size / 1e6, gb=need / 1e9))
         ram = total_ram_bytes()
         if ram and need > ram * 0.6:
-            st.warning(f"Bu seçim bilgisayarın belleğini ({ram / 1e9:,.0f} GB) zorlayabilir. "
-                       "Daha az dosya seçin.")
+            st.warning(t("ram_warning", gb=ram / 1e9))
     else:
         SOURCES = []
 
     uploads_on_disk = ingest.list_uploads()
     if uploads_on_disk:
         disk_total = sum(size for _, size, _, _ in uploads_on_disk)
-        with st.expander(f"🗑️ Yüklenen veriler ({disk_total / 1e9:,.2f} GB)"):
-            st.caption(f"Diskte {len(uploads_on_disk)} kaynak var. "
-                       f"{ingest.UPLOAD_MAX_AGE_DAYS} gün kullanılmayanlar ve toplam "
-                       f"{ingest.UPLOAD_MAX_BYTES / 1e9:.0f} GB'ı aşan kısım (en eski kullanılandan "
-                       "başlayarak) uygulama açılırken otomatik silinir.")
+        with st.expander(t("uploads_on_disk", gb=disk_total / 1e9)):
+            st.caption(t("uploads_caption", n=len(uploads_on_disk), days=ingest.UPLOAD_MAX_AGE_DAYS,
+                         max_gb=ingest.UPLOAD_MAX_BYTES / 1e9))
             del_current, del_all = st.columns(2)
-            if del_current.button("Bu kaynağı sil", disabled=not folders, use_container_width=True):
+            if del_current.button(t("delete_this"), disabled=not folders, use_container_width=True):
                 for folder in folders:
                     ingest.delete_upload(folder)
                 reset_uploads()
-            if del_all.button("Tümünü sil", use_container_width=True):
+            if del_all.button(t("delete_all"), use_container_width=True):
                 ingest.delete_all_uploads()
                 reset_uploads()
 
     st.divider()
-    st.markdown("### Pipeline aşamaları")
-    st.markdown("""
-    1. 📂 **Veri Yükleme**
-    2. 🧹 **Temizleme**
-    3. 🏷️ **Etiketleme**
-    4. ⚖️ **Imbalance Analizi**
-    5. 📊 **Feature Grupları**
-    """)
+    st.markdown(t("pipeline_title"))
+    st.markdown(t("pipeline_steps"))
     st.divider()
-    st.caption("Tüm aşamalar önbelleğe alınır. Seçim değişirse yeniden hesaplanır.")
+    st.caption(t("cache_caption"))
 
 # ── Seçimden türetilen tablolar ─────────────────────────
 FILE_MAP      = {p.name: file_meta(p.name)['segment'] for p in SOURCES}
-DAY_LABELS    = {file_meta(p.name)['segment']: file_meta(p.name).get('title', p.name) for p in SOURCES}
+DAY_LABELS    = {file_meta(p.name)['segment']: localized_title(file_meta(p.name), p.name) for p in SOURCES}
 ATTACK_GROUPS = registry.label_group_ids(CFG)   # ham etiket → grup id (normal = -1)
-GROUP_NAMES   = registry.group_titles()         # grup id → başlık
+GROUP_NAMES   = {g['id']: localized_title(g, str(g['id']))   # grup id → başlık (normal hariç)
+                 for g in registry.load_taxonomy().values() if g['id'] >= 0}
 LABEL_COL     = CFG['label_column']
 NORMAL_LABELS = ([lbl for lbl, gid in ATTACK_GROUPS.items() if gid == -1]
                  or list(registry.NORMAL_LABEL_GUESSES))
+DATASET_TITLE = CFG['title'] if DATASET not in ('_bilinmeyen', '_bos') else t("unknown_dataset")
 
 # Seçim değişince önceki aşamaların sonuçlarını unut
 SOURCE_KEY = f"{DATASET}:" + "|".join(f"{p.resolve()}@{p.stat().st_mtime_ns}" for p in SOURCES)
@@ -284,7 +264,8 @@ def color_ratio(ratio):
 
 @st.cache_data(show_spinner=False)
 def load_data(source_key, _sources):
-    """_sources: CSV yolları. Önbellek anahtarı source_key (dataset + yollar + değişme zamanı)."""
+    """_sources: CSV yolları. Önbellek anahtarı source_key (dataset + yollar + değişme zamanı).
+    load_log dilden bağımsız anahtarlar kullanır; ekranda çevrilir."""
     frames = []
     load_log = []
 
@@ -293,7 +274,7 @@ def load_data(source_key, _sources):
         df = pd.read_csv(path, encoding='utf-8', low_memory=False)
         df.columns = df.columns.str.strip()
         if LABEL_COL not in df.columns:
-            raise ValueError(f"{fname}: '{LABEL_COL}' etiket sütunu bulunamadı")
+            raise ValueError(f"{fname}: label column '{LABEL_COL}' not found")
         if LABEL_COL != 'Label':
             df = df.drop(columns=['Label'], errors='ignore').rename(columns={LABEL_COL: 'Label'})
         df['Label'] = registry.normalize_labels(df['Label'], CFG)
@@ -301,11 +282,11 @@ def load_data(source_key, _sources):
         df['day'] = day_tag
         classes = df['Label'].unique().tolist()
         load_log.append({
-            'Dosya': fname.replace('.pcap_ISCX.csv', ''),
-            'Gün': DAY_LABELS[day_tag],
-            'Kayıt': len(df),
-            'Sınıflar': len(classes),
-            'Etiketler': ', '.join(sorted(classes))
+            'file': fname.replace('.pcap_ISCX.csv', ''),
+            'segment': day_tag,
+            'rows': len(df),
+            'classes': len(classes),
+            'labels': ', '.join(sorted(classes))
         })
         frames.append(df)
 
@@ -345,47 +326,48 @@ def label_data(data_hash, _data):
 # ══════════════════════════════════════════════════════
 st.markdown(f"""
 <div class="stage-header">
-    <h1 style="margin:0;font-size:1.8rem">🛡️ {CFG["title"]} Anomali Tespit Pipeline</h1>
-    <p style="margin:4px 0 0;opacity:0.85">Paralel + Seri Neural Network · {len(GROUP_NAMES)} Saldırı Grubu · İnanç Filtresi</p>
+    <h1 style="margin:0;font-size:1.8rem">{t("header_title", title=DATASET_TITLE)}</h1>
+    <p style="margin:4px 0 0;opacity:0.85">{t("header_sub", n=len(GROUP_NAMES))}</p>
 </div>
 """, unsafe_allow_html=True)
 
 # ══════════════════════════════════════════════════════
 # SEKMELİ GÖRÜNÜM
 # ══════════════════════════════════════════════════════
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
-    "📂 Veri Yükleme",
-    "🧹 Temizleme",
-    "🏷️ Etiketleme",
-    "⚖️ Imbalance",
-    "📊 Feature Grupları",
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+    t("tab_load"),
+    t("tab_clean"),
+    t("tab_label"),
+    t("tab_imbalance"),
+    t("tab_features"),
+    t("tab_drift"),
 ])
 
 # ══════════════════════════════════════════════════════
 # TAB 1: VERİ YÜKLEME
 # ══════════════════════════════════════════════════════
 with tab1:
-    st.subheader("Aşama 0 — Veri Yükleme")
+    st.subheader(t("load_header"))
 
     col_btn, col_info = st.columns([1, 3])
     with col_btn:
-        load_btn = st.button("🚀 Veriyi Yükle", type="primary", use_container_width=True,
+        load_btn = st.button(t("load_btn"), type="primary", use_container_width=True,
                              disabled=not SOURCES)
 
     if load_btn or 'data' in st.session_state:
 
         if 'data' not in st.session_state or load_btn:
-            with st.spinner("CSV dosyaları okunuyor..."):
-                progress = st.progress(0, text="Dosyalar taranıyor...")
+            with st.spinner(t("reading_csv")):
+                progress = st.progress(0, text=t("scanning"))
                 data, load_log = load_data(SOURCE_KEY, SOURCES)
                 missing = MISSING
                 for i in range(100):
                     time.sleep(0.005)
-                    progress.progress(i + 1, text=f"Yükleniyor... %{i+1}")
+                    progress.progress(i + 1, text=t("loading_pct", p=i + 1))
                 progress.empty()
 
             if data is None:
-                st.error("❌ Yüklenecek CSV seçilmedi. Soldaki panelden dosya seçin.")
+                st.error(t("no_csv"))
                 st.stop()
 
             st.session_state['data']     = data
@@ -397,68 +379,69 @@ with tab1:
         missing  = st.session_state['missing']
 
         # Özet metrikler
-        st.markdown("#### Özet")
+        st.markdown(t("summary"))
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Toplam kayıt", f"{len(data):,}")
-        m2.metric("Yüklenen dosya", len(load_log))
-        m3.metric("Sütun sayısı", len(data.columns))
-        m4.metric("Eksik dosya", len(missing))
+        m1.metric(t("total_rows"), f"{len(data):,}")
+        m2.metric(t("loaded_files"), len(load_log))
+        m3.metric(t("n_columns"), len(data.columns))
+        m4.metric(t("missing_files"), len(missing))
 
         # Yükleme logu
-        st.markdown("#### Dosya detayları")
+        st.markdown(t("file_details"))
         log_df = pd.DataFrame(load_log)
+        if len(log_df):
+            log_df['segment'] = log_df['segment'].map(lambda s: DAY_LABELS.get(s, s))
+            log_df = log_df.rename(columns={
+                'file': t("col_file"), 'segment': t("col_day"), 'rows': t("col_rows"),
+                'classes': t("col_classes"), 'labels': t("col_labels"),
+            })
         st.dataframe(log_df, use_container_width=True, hide_index=True)
 
         # Eksik dosyalar
         if missing:
-            st.markdown('<div class="warn-box">⚠️ <b>Bulunamayan dosyalar:</b><br>' +
-                        '<br>'.join(f'• {f}' for f in missing) + '</div>',
-                        unsafe_allow_html=True)
+            st.warning(t("missing_files_box") + "\n" + "\n".join(f"- {f}" for f in missing))
 
         # Genel Label dağılımı
-        st.markdown("#### Tüm veri sınıf dağılımı")
+        st.markdown(t("label_dist"))
         label_counts = data['Label'].value_counts().reset_index()
-        label_counts.columns = ['Etiket', 'Sayı']
-        label_counts['Oran %'] = (label_counts['Sayı'] / len(data) * 100).round(3)
-        label_counts['Tür'] = label_counts['Etiket'].apply(
-            lambda x: '🟢 Normal' if x in NORMAL_LABELS else '🔴 Saldırı'
+        label_counts.columns = [t("col_label"), t("col_count")]
+        label_counts[t("col_ratio")] = (label_counts[t("col_count")] / len(data) * 100).round(3)
+        label_counts[t("col_type")] = label_counts[t("col_label")].apply(
+            lambda x: f'🟢 {t("normal")}' if x in NORMAL_LABELS else f'🔴 {t("attack")}'
         )
         st.dataframe(label_counts, use_container_width=True, hide_index=True)
 
         # Gün bazlı dağılım grafiği
-        st.markdown("#### Gün bazlı kayıt dağılımı")
+        st.markdown(t("day_dist"))
         day_counts = data.groupby('day').agg(
-            Toplam=('Label', 'count'),
-            Normal=('Label', lambda x: x.isin(NORMAL_LABELS).sum()),
-            Saldiri=('Label', lambda x: (~x.isin(NORMAL_LABELS)).sum())
+            normal=('Label', lambda x: x.isin(NORMAL_LABELS).sum()),
+            attack=('Label', lambda x: (~x.isin(NORMAL_LABELS)).sum())
         ).reset_index()
-        day_counts['Gün'] = day_counts['day'].map(DAY_LABELS)
-        st.bar_chart(day_counts.set_index('Gün')[['Normal', 'Saldiri']])
+        day_counts[t("col_day")] = day_counts['day'].map(DAY_LABELS)
+        day_counts = day_counts.rename(columns={'normal': t("normal"), 'attack': t("attack")})
+        st.bar_chart(day_counts.set_index(t("col_day"))[[t("normal"), t("attack")]])
 
-        st.markdown('<div class="success-box">✅ Veri başarıyla yüklendi. "Temizleme" sekmesine geçebilirsiniz.</div>',
-                    unsafe_allow_html=True)
+        st.success(t("load_done"))
     else:
-        st.markdown('<div class="info-box">ℹ️ Soldaki panelden veri kaynağını ve CSV dosyalarını seçin, '
-                    'sonra yukarıdaki butona tıklayın.</div>',
-                    unsafe_allow_html=True)
+        st.info(t("load_hint"))
 
 # ══════════════════════════════════════════════════════
 # TAB 2: TEMİZLEME
 # ══════════════════════════════════════════════════════
 with tab2:
-    st.subheader("Aşama 1 — Veri Temizleme")
+    st.subheader(t("clean_header"))
 
     if 'data' not in st.session_state:
-        st.warning("Önce **Veri Yükleme** sekmesinden veriyi yükleyin.")
+        st.warning(t("need_load"))
         st.stop()
 
     raw_data = st.session_state['data']
 
-    clean_btn = st.button("🧹 Temizlemeyi Başlat", type="primary")
+    clean_btn = st.button(t("clean_btn"), type="primary")
 
     if clean_btn or 'clean_data' in st.session_state:
         if 'clean_data' not in st.session_state or clean_btn:
-            with st.spinner("Inf ve NaN değerler temizleniyor..."):
+            with st.spinner(t("cleaning")):
                 data_hash = f"{SOURCE_KEY}:{len(raw_data)}"
                 clean, before, after, dropped, inf_counts, nan_counts = clean_data(data_hash, raw_data)
                 st.session_state['clean_data'] = clean
@@ -469,58 +452,57 @@ with tab2:
 
         # Metrikler
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Temizleme öncesi", f"{before:,}")
-        c2.metric("Temizleme sonrası", f"{after:,}")
-        c3.metric("Silinen satır", f"{dropped:,}",
+        c1.metric(t("before_clean"), f"{before:,}")
+        c2.metric(t("after_clean"), f"{after:,}")
+        c3.metric(t("dropped_rows"), f"{dropped:,}",
                   delta=f"-{dropped/before*100:.2f}%", delta_color="inverse")
-        c4.metric("Veri kaybı", f"{dropped/before*100:.3f}%")
+        c4.metric(t("data_loss"), f"{dropped/before*100:.3f}%")
 
         st.divider()
 
         col_inf, col_nan = st.columns(2)
 
         with col_inf:
-            st.markdown("#### Inf değer dağılımı (feature bazlı)")
+            st.markdown(t("inf_dist"))
             inf_df = inf_counts[inf_counts > 0].reset_index()
             if len(inf_df) > 0:
-                inf_df.columns = ['Feature', 'Inf Sayısı']
+                inf_df.columns = ['Feature', t("col_inf")]
                 st.dataframe(inf_df, use_container_width=True, hide_index=True)
             else:
-                st.success("Inf değer bulunamadı.")
+                st.success(t("no_inf"))
 
         with col_nan:
-            st.markdown("#### NaN değer dağılımı (feature bazlı)")
+            st.markdown(t("nan_dist"))
             nan_df = nan_counts[nan_counts > 0].reset_index()
             if len(nan_df) > 0:
-                nan_df.columns = ['Feature', 'NaN Sayısı']
+                nan_df.columns = ['Feature', t("col_nan")]
                 st.dataframe(nan_df, use_container_width=True, hide_index=True)
             else:
-                st.success("NaN değer bulunamadı.")
+                st.success(t("no_nan"))
 
         st.divider()
-        st.markdown("#### Temiz veriden ilk 5 satır önizleme")
+        st.markdown(t("preview"))
         st.dataframe(clean.head(), use_container_width=True)
 
-        st.markdown('<div class="success-box">✅ Temizleme tamamlandı. "Etiketleme" sekmesine geçebilirsiniz.</div>',
-                    unsafe_allow_html=True)
+        st.success(t("clean_done"))
 
 # ══════════════════════════════════════════════════════
 # TAB 3: ETİKETLEME
 # ══════════════════════════════════════════════════════
 with tab3:
-    st.subheader("Aşama 2 — Binary & Multi-class Etiketleme")
+    st.subheader(t("label_header"))
 
     if 'clean_data' not in st.session_state:
-        st.warning("Önce **Temizleme** sekmesini çalıştırın.")
+        st.warning(t("need_clean"))
         st.stop()
 
     clean = st.session_state['clean_data']
 
-    label_btn = st.button("🏷️ Etiketlemeyi Başlat", type="primary")
+    label_btn = st.button(t("label_btn"), type="primary")
 
     if label_btn or 'labeled_data' in st.session_state:
         if 'labeled_data' not in st.session_state or label_btn:
-            with st.spinner("Etiketler oluşturuluyor..."):
+            with st.spinner(t("labeling")):
                 data_hash = f"{SOURCE_KEY}:{len(clean)}"
                 labeled, benign_unmatched = label_data(data_hash, clean)
                 st.session_state['labeled_data']       = labeled
@@ -531,53 +513,50 @@ with tab3:
 
         # Eşleşmeyen etiketler
         if benign_unmatched:
-            st.markdown(f'<div class="danger-box">❌ <b>Config\'te eşlemesi olmayan etiketler</b>: {", ".join(benign_unmatched)}<br>datasets/{DATASET}.toml → [labels] altına ekleyin.</div>',
-                        unsafe_allow_html=True)
+            st.error(t("unmatched", labels=", ".join(benign_unmatched), ds=DATASET))
         else:
-            st.markdown('<div class="success-box">✅ Tüm saldırı etiketleri gruplara başarıyla eşlendi.</div>',
-                        unsafe_allow_html=True)
+            st.success(t("all_matched"))
 
         st.divider()
 
         col_bin, col_multi = st.columns(2)
 
         with col_bin:
-            st.markdown("#### Binary etiket (Stage 1 — 1. Elek)")
+            st.markdown(t("binary_title"))
             bin_counts = labeled['binary_label'].value_counts().reset_index()
-            bin_counts.columns = ['Etiket (0/1)', 'Sayı']
-            bin_counts['Açıklama'] = bin_counts['Etiket (0/1)'].map({0: '🟢 Normal', 1: '🔴 Anomali'})
-            bin_counts['Oran %']   = (bin_counts['Sayı'] / len(labeled) * 100).round(3)
+            bin_counts.columns = [t("col_label01"), t("col_count")]
+            bin_counts[t("col_desc")] = bin_counts[t("col_label01")].map(
+                {0: f'🟢 {t("normal")}', 1: f'🔴 {t("anomaly")}'})
+            bin_counts[t("col_ratio")] = (bin_counts[t("col_count")] / len(labeled) * 100).round(3)
             st.dataframe(bin_counts, use_container_width=True, hide_index=True)
 
             anomali_oran = labeled['binary_label'].mean() * 100
             if anomali_oran < 1:
-                st.markdown(f'<div class="danger-box">⚠️ Anomali oranı <b>%{anomali_oran:.3f}</b> → %1 altında! SMOTE zorunlu.</div>',
-                            unsafe_allow_html=True)
+                st.error(t("anomaly_low", p=anomali_oran))
             else:
-                st.markdown(f'<div class="info-box">ℹ️ Anomali oranı <b>%{anomali_oran:.2f}</b> → class_weight yeterli.</div>',
-                            unsafe_allow_html=True)
+                st.info(t("anomaly_ok", p=anomali_oran))
 
         with col_multi:
-            st.markdown("#### Multi-class etiket (Stage 2 — 2. Elek)")
+            st.markdown(t("multi_title"))
             multi_counts = (
                 labeled[labeled['binary_label'] == 1]['multi_label']
                 .value_counts().reset_index()
             )
-            multi_counts.columns = ['Grup ID', 'Sayı']
-            multi_counts['Grup Adı'] = multi_counts['Grup ID'].map(GROUP_NAMES)
-            multi_counts['Oran %']   = (multi_counts['Sayı'] /
-                                         multi_counts['Sayı'].sum() * 100).round(2)
-            multi_counts['Strateji'] = multi_counts['Sayı'].apply(
-                lambda x: '🔴 SMOTE zorunlu' if x < 50
-                else ('🟡 CW dikkat' if x < 2000 else '🟢 class_weight')
+            multi_counts.columns = [t("col_group_id"), t("col_count")]
+            multi_counts[t("col_group_name")] = multi_counts[t("col_group_id")].map(GROUP_NAMES)
+            multi_counts[t("col_ratio")] = (multi_counts[t("col_count")] /
+                                            multi_counts[t("col_count")].sum() * 100).round(2)
+            multi_counts[t("col_strategy")] = multi_counts[t("col_count")].apply(
+                lambda x: t("smote_required") if x < 50
+                else (t("cw_careful") if x < 2000 else '🟢 class_weight')
             )
-            st.dataframe(multi_counts.sort_values('Grup ID'),
+            st.dataframe(multi_counts.sort_values(t("col_group_id")),
                          use_container_width=True, hide_index=True)
 
         st.divider()
-        st.markdown("#### Attack group haritası")
+        st.markdown(t("group_map"))
         group_table = pd.DataFrame([
-            {'Grup': k, 'ID': v, 'Grup Adı': GROUP_NAMES.get(v, 'Normal (kullanılmaz)')}
+            {t("col_group"): k, 'ID': v, t("col_group_name"): GROUP_NAMES.get(v, t("normal_unused"))}
             for k, v in ATTACK_GROUPS.items()
         ])
         st.dataframe(group_table, use_container_width=True, hide_index=True)
@@ -586,38 +565,35 @@ with tab3:
 # TAB 4: IMBALANCE ANALİZİ
 # ══════════════════════════════════════════════════════
 with tab4:
-    st.subheader("Aşama 3 — Imbalance Analizi & Class Weight")
+    st.subheader(t("imb_header"))
 
     if 'labeled_data' not in st.session_state:
-        st.warning("Önce **Etiketleme** sekmesini çalıştırın.")
+        st.warning(t("need_label"))
         st.stop()
 
     labeled = st.session_state['labeled_data']
 
     from sklearn.utils.class_weight import compute_class_weight
 
-    st.markdown("#### Binary class weight (Stage 1)")
+    st.markdown(t("binary_cw"))
 
     y_bin = labeled['binary_label'].values
     if len(np.unique(y_bin)) < 2:
-        only = "normal" if y_bin.max() == 0 else "saldırı"
-        st.info(f"Seçilen veride sadece **{only}** trafik var; binary class weight hesaplanamaz. "
-                "Hem normal hem saldırı içeren dosyaları seçin.")
+        only = t("only_normal") if y_bin.max() == 0 else t("only_attack")
+        st.info(t("only_one_class", what=only))
     else:
         w = compute_class_weight('balanced', classes=np.array([0, 1]), y=y_bin)
         cw_bin = {0: float(w[0]), 1: float(w[1])}
 
         cw1, cw2, cw3 = st.columns(3)
-        cw1.metric("Normal ağırlığı (0)", f"{cw_bin[0]:.4f}")
-        cw2.metric("Anomali ağırlığı (1)", f"{cw_bin[1]:.4f}")
-        cw3.metric("Ağırlık oranı (1/0)", f"{cw_bin[1]/cw_bin[0]:.1f}x")
+        cw1.metric(t("w_normal"), f"{cw_bin[0]:.4f}")
+        cw2.metric(t("w_anomaly"), f"{cw_bin[1]:.4f}")
+        cw3.metric(t("w_ratio"), f"{cw_bin[1]/cw_bin[0]:.1f}x")
 
-    st.markdown('<div class="info-box">ℹ️ class_weight=\'balanced\' formülü: <b>N_total / (N_classes × N_class_i)</b>.<br>'
-                'Anomali ağırlığı yüksekse model anomaliyi daha fazla önemser — kayıp fonksiyonunda penalize edilir.</div>',
-                unsafe_allow_html=True)
+    st.info(t("cw_formula"))
 
     st.divider()
-    st.markdown("#### Gün bazlı imbalance özeti")
+    st.markdown(t("day_imb"))
 
     day_imbalance = []
     for day_tag in FILE_MAP.values():
@@ -629,27 +605,26 @@ with tab4:
         atk    = (sub['binary_label'] == 1).sum()
         ratio  = atk / total * 100
         day_imbalance.append({
-            'Gün': DAY_LABELS.get(day_tag, day_tag),
-            'Toplam': total,
-            'Normal': normal,
-            'Saldırı': atk,
-            'Anomali %': round(ratio, 3),
-            'Durum': ('🔴 SMOTE' if ratio < 1 and atk > 0
-                      else ('🟡 CW' if ratio < 5
-                            else ('🟢 Dengeli' if ratio > 40 else '🟡 CW'))),
+            t("col_day"): DAY_LABELS.get(day_tag, day_tag),
+            t("col_total"): total,
+            t("normal"): normal,
+            t("attack"): atk,
+            t("col_anomaly_pct"): round(ratio, 3),
+            t("col_status"): (t("st_smote") if ratio < 1 and atk > 0
+                              else (t("st_cw") if ratio < 5
+                                    else (t("st_balanced") if ratio > 40 else t("st_cw")))),
         })
     imb_df = pd.DataFrame(day_imbalance)
     st.dataframe(imb_df, use_container_width=True, hide_index=True)
 
     st.divider()
-    st.markdown("#### Multi-class (Stage 2) class weight")
+    st.markdown(t("multi_cw"))
 
     y_mul_only = labeled[labeled['binary_label'] == 1]['multi_label'].values
     y_mul_only = y_mul_only[y_mul_only >= 0].astype(int)   # -1 (normal) çıkar
     existing_classes = np.unique(y_mul_only)               # gerçekte var olan sınıflar
     if len(existing_classes) == 0:
-        st.info("Gruplara eşlenmiş saldırı etiketi yok (veride saldırı yok ya da dataset "
-                "tanınmadı), Stage 2 ağırlıkları hesaplanamaz.")
+        st.info(t("no_groups"))
         cw_mul = {}
     else:
         w_mul = compute_class_weight('balanced', classes=existing_classes, y=y_mul_only)
@@ -657,20 +632,19 @@ with tab4:
 
     cw_df = pd.DataFrame([
         {
-            'Grup ID': k,
-            'Grup Adı': GROUP_NAMES.get(k, '?'),
-            'Sayı': int((y_mul_only == k).sum()),
+            t("col_group_id"): k,
+            t("col_group_name"): GROUP_NAMES.get(k, '?'),
+            t("col_count"): int((y_mul_only == k).sum()),
             'Class Weight': round(v, 4),
-            'SMOTE gerekli?': '🔴 Evet' if (y_mul_only == k).sum() < 50 else '🟢 Hayır',
+            t("col_smote_needed"): t("yes") if (y_mul_only == k).sum() < 50 else t("no"),
         }
         for k, v in cw_mul.items()
     ])
     st.dataframe(cw_df, use_container_width=True, hide_index=True)
 
-    st.markdown('<div class="warn-box">⚠️ <b>SMOTE hedefi:</b> 50\'den az örnek içeren sınıflar (Heartbleed, Infiltration, SQLi) '
-                'için minimum 2000 sentetik örnek üretilecek.</div>', unsafe_allow_html=True)
+    st.warning(t("smote_target"))
 
-    with st.expander("Python kodu — class_weight hesaplama"):
+    with st.expander(t("code_cw")):
         st.code("""
 from sklearn.utils.class_weight import compute_class_weight
 import numpy as np
@@ -679,7 +653,7 @@ import numpy as np
 w = compute_class_weight('balanced', classes=np.array([0,1]), y=y_bin)
 class_weight_s1 = {0: float(w[0]), 1: float(w[1])}
 
-# Multi-class (Stage 2 — sadece anomali örnekler)
+# Multi-class (Stage 2 — anomalies only)
 y_mul_only = y_mul[y_bin == 1].astype(int)
 w_mul = compute_class_weight('balanced', classes=np.arange(5), y=y_mul_only)
 class_weight_s2 = {i: float(w_mul[i]) for i in range(5)}
@@ -689,16 +663,16 @@ class_weight_s2 = {i: float(w_mul[i]) for i in range(5)}
 # TAB 5: FEATURE GRUPLARI
 # ══════════════════════════════════════════════════════
 with tab5:
-    st.subheader("Aşama 4 — Feature Gruplandırma (Paralel NN için)")
+    st.subheader(t("feat_header"))
 
     if 'labeled_data' not in st.session_state:
-        st.warning("Önce **Etiketleme** sekmesini çalıştırın.")
+        st.warning(t("need_label"))
         st.stop()
 
     labeled = st.session_state['labeled_data']
     feature_cols = [c for c in labeled.columns if c not in DROP_COLS]
 
-    st.metric("Toplam feature sayısı", len(feature_cols))
+    st.metric(t("n_features"), len(feature_cols))
 
     # Feature grupları
     FLOW_NAMES = [
@@ -743,40 +717,40 @@ with tab5:
     packet_feats = packet_feats + remaining  # geri kalanları packet'e ekle
 
     groups = {
-        '🌊 Paket 1 — Flow Stats':      flow_feats,
-        '📦 Paket 2 — Packet Details':  packet_feats,
-        '⏱️ Paket 3 — Time Features':   time_feats,
-        '🚩 Paket 4 — Flags & TCP':     flag_feats,
+        t("grp_flow"):   flow_feats,
+        t("grp_packet"): packet_feats,
+        t("grp_time"):   time_feats,
+        t("grp_flag"):   flag_feats,
     }
 
     # Özet
     g1, g2, g3, g4 = st.columns(4)
     cols_list = [g1, g2, g3, g4]
     for col, (gname, gfeats) in zip(cols_list, groups.items()):
-        col.metric(gname.split('—')[1].strip(), f"{len(gfeats)} feature")
+        col.metric(gname.split('—')[1].strip(), t("n_feat_metric", n=len(gfeats)))
 
     st.divider()
 
     for gname, gfeats in groups.items():
-        with st.expander(f"{gname} ({len(gfeats)} feature)"):
+        with st.expander(f"{gname} ({t('n_feat_metric', n=len(gfeats))})"):
             if gfeats:
                 feat_df = pd.DataFrame({
                     'Feature': gfeats,
-                    'Veri tipi': [str(labeled[f].dtype) for f in gfeats],
+                    t("col_dtype"): [str(labeled[f].dtype) for f in gfeats],
                     'Min': [labeled[f].min() for f in gfeats],
                     'Max': [labeled[f].max() for f in gfeats],
-                    'Ortalama': [labeled[f].mean() for f in gfeats],
+                    t("col_mean"): [labeled[f].mean() for f in gfeats],
                     'Std': [labeled[f].std() for f in gfeats],
                 })
                 st.dataframe(feat_df.round(4), use_container_width=True, hide_index=True)
             else:
-                st.info("Bu grupta eşleşen feature bulunamadı.")
+                st.info(t("no_feat_in_group"))
 
     st.divider()
-    st.markdown("#### Tüm feature listesi")
+    st.markdown(t("all_features"))
     all_feat_df = pd.DataFrame({
         'Feature': feature_cols,
-        'Grup': [
+        t("col_group"): [
             'Flow' if f in flow_feats else
             'Time' if f in time_feats else
             'Flag' if f in flag_feats else
@@ -787,7 +761,7 @@ with tab5:
     })
     st.dataframe(all_feat_df, use_container_width=True, hide_index=True)
 
-    with st.expander("Python kodu — feature grupları ve index hazırlama"):
+    with st.expander(t("code_feat")):
         st.code("""
 def safe_idx(names, all_cols):
     return [all_cols.index(n) for n in names if n in all_cols]
@@ -802,13 +776,134 @@ X_packet = X_scaled[:, idx_packet]
 X_time   = X_scaled[:, idx_time]
 X_flag   = X_scaled[:, idx_flag]
 
-# Paralel NN'e giriş:
+# Input of the parallel NN:
 model_s1.fit(
     [X_flow, X_packet, X_time, X_flag], y_bin,
     class_weight=class_weight_s1
 )
         """, language='python')
 
-    st.markdown('<div class="success-box">✅ Tüm ön işleme aşamaları tamamlandı. '
-                'Bir sonraki adım: StandardScaler + train/test split + Keras model inşası.</div>',
-                unsafe_allow_html=True)
+    st.success(t("prep_done"))
+
+# ══════════════════════════════════════════════════════
+# TAB 6: DAĞILIM KAYMASI
+# ══════════════════════════════════════════════════════
+@st.cache_data(show_spinner=False)
+def compute_drift(key, _labeled, features, ref_segment, segments, normal_only, max_rows, threshold):
+    """key: önbellek anahtarı (veri + ayarlar). _labeled önbellek anahtarına girmez."""
+    return drift.shift_by_segment(_labeled, list(features), ref_segment, list(segments),
+                                  normal_only=normal_only, max_rows=max_rows, threshold=threshold)
+
+with tab6:
+    st.subheader(t("drift_header"))
+    st.info(t("drift_intro"))
+
+    if 'labeled_data' not in st.session_state:
+        st.warning(t("need_label"))
+    else:
+        labeled = st.session_state['labeled_data']
+        drift_feats = tuple(c for c in labeled.columns
+                            if c not in DROP_COLS and pd.api.types.is_numeric_dtype(labeled[c]))
+        segments = tuple(s for s in dict.fromkeys(FILE_MAP.values()) if s in set(labeled['day']))
+
+        def seg_name(s):
+            return t("noise_floor") if s == drift.NOISE_FLOOR else DAY_LABELS.get(s, s)
+
+        if len(segments) < 2:
+            st.info(t("need_two_segments"))
+        else:
+            c1, c2 = st.columns(2)
+            ref_seg = c1.selectbox(
+                t("ref_segment"), segments,
+                index=segments.index('monday') if 'monday' in segments else 0,
+                format_func=seg_name, key="drift_ref")
+            normal_only = c2.radio(
+                t("traffic"), [True, False],
+                format_func=lambda v: t("traffic_normal") if v else t("traffic_all"),
+                help=t("traffic_help"), key="drift_normal_only")
+            c3, c4 = st.columns(2)
+            max_rows = c3.number_input(t("max_rows"), 1_000, 500_000, 50_000, 1_000,
+                                       help=t("max_rows_help"), key="drift_max_rows")
+            threshold = c4.slider(t("threshold"), 0.05, 0.5, 0.10, 0.05, help=t("threshold_help"),
+                                  key="drift_threshold")
+
+            key = f"{SOURCE_KEY}:{len(labeled)}:{ref_seg}:{normal_only}:{max_rows}:{threshold}"
+            try:
+                with st.spinner(t("computing_drift")):
+                    summary, matrix, per_feature = compute_drift(
+                        key, labeled, drift_feats, ref_seg, segments, normal_only, int(max_rows), threshold)
+            except ValueError as e:
+                st.error(t("ref_too_small", err=e))
+                summary = None
+
+            if summary is not None:
+                noise = summary.iloc[0]
+                rest = summary.iloc[1:]
+                m1, m2, m3 = st.columns(3)
+                m1.metric(t("m_noise"), f"{noise['mean_ks']:.3f}")
+                if len(rest):
+                    top = rest.loc[rest['mean_ks'].idxmax()]
+                    m2.metric(t("m_top"), seg_name(top['segment']),
+                              t("m_top_delta", v=top['mean_ks']), delta_color="off")
+                    m3.metric(t("m_over_noise"),
+                              f"{int((rest['mean_ks'] > 2 * noise['mean_ks']).sum())} / {len(rest)}")
+
+                st.markdown(t("seg_summary"))
+                view = summary.assign(segment=summary['segment'].map(seg_name)).rename(columns={
+                    'segment': t("col_segment"), 'n_ref': t("col_n_ref"), 'n_tgt': t("col_n_tgt"),
+                    'mean_ks': t("col_mean_ks"), 'median_ks': t("col_median_ks"),
+                    'ks_crit': t("col_ks_crit"), 'n_shifted': t("col_n_shifted"), 'top': t("col_top"),
+                })
+                st.dataframe(
+                    view, use_container_width=True, hide_index=True,
+                    column_config={
+                        t("col_mean_ks"): st.column_config.ProgressColumn(format="%.3f", min_value=0, max_value=1),
+                        t("col_median_ks"): st.column_config.NumberColumn(format="%.3f"),
+                        t("col_ks_crit"): st.column_config.NumberColumn(format="%.3f"),
+                    })
+                st.caption(t("noise_caption"))
+
+                st.markdown(t("mean_shift"))
+                chart_df = view[[t("col_segment"), t("col_mean_ks")]].set_axis(['segment', 'mean_ks'], axis=1)
+                st.altair_chart(
+                    alt.Chart(chart_df).mark_bar().encode(
+                        x=alt.X('mean_ks:Q', title=t("col_mean_ks"),
+                                scale=alt.Scale(domain=[0, max(0.3, chart_df['mean_ks'].max())])),
+                        y=alt.Y('segment:N', sort=None, title=None),
+                        tooltip=[alt.Tooltip('segment:N', title=t("col_segment")),
+                                 alt.Tooltip('mean_ks:Q', title=t("col_mean_ks"), format='.3f')],
+                    ) + alt.Chart(pd.DataFrame({'x': [noise['mean_ks']]})).mark_rule(
+                        strokeDash=[4, 4]).encode(x='x:Q'),
+                    use_container_width=True)
+
+                st.markdown(t("top_features"))
+                ranked = matrix.drop(columns=[drift.NOISE_FLOOR]).max(axis=1).sort_values(ascending=False)
+                top_feats = matrix.loc[ranked.index[:15]].rename(columns=seg_name)
+                st.dataframe(
+                    top_feats, use_container_width=True,
+                    column_config={c: st.column_config.ProgressColumn(c, format="%.2f", min_value=0, max_value=1)
+                                   for c in top_feats.columns})
+
+                st.markdown(t("ecdf_title"))
+                st.caption(t("ecdf_caption"))
+                e1, e2 = st.columns(2)
+                feat = e1.selectbox("Feature", list(ranked.index), key="drift_feature")
+                targets = [s for s in segments if s != ref_seg]
+                tgt_seg = e2.selectbox(t("target_segment"), targets, format_func=seg_name, key="drift_target")
+                base = labeled[labeled['binary_label'] == 0] if normal_only else labeled
+                ecdf = drift.ecdf_frame(base.loc[base['day'] == ref_seg, feat],
+                                        base.loc[base['day'] == tgt_seg, feat],
+                                        seg_name(ref_seg), seg_name(tgt_seg))
+                st.altair_chart(
+                    alt.Chart(ecdf).mark_line(interpolate='step-after').encode(
+                        x=alt.X('value:Q', title=feat), y=alt.Y('ecdf:Q', title=t("cum_share")),
+                        color=alt.Color('series:N', title=None)),
+                    use_container_width=True)
+
+                with st.expander(t("all_feats_for", seg=seg_name(tgt_seg))):
+                    pf = per_feature.get(tgt_seg, pd.DataFrame(columns=['feature', 'ks', 'wasserstein_sigma']))
+                    st.dataframe(pf.round(4).rename(columns={
+                        'feature': 'Feature', 'ks': 'KS', 'wasserstein_sigma': t("col_wasserstein")}),
+                        use_container_width=True, hide_index=True)
+
+                st.warning(t("drift_limits"))

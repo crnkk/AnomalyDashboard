@@ -27,6 +27,7 @@ title = "Web Attack"
 [groups.recon]
 id = 3
 title = "Port Scan / Keşif"
+title_en = "Port Scan / Reconnaissance"
 
 [groups.bot_infiltration]
 id = 4

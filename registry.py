@@ -1,10 +1,10 @@
-"""Dataset kaydı: datasets/*.toml dosyalarını okur, veri klasörlerini çözer.
+"""dataset: datasets/*.toml dosyalarını okur, veri klasörlerini çözer.
 """
 import os
 from pathlib import Path
 
 try:
-    import tomllib  # Python 3.11+
+    import tomllib  
 except ModuleNotFoundError:
     import tomli as tomllib
 
@@ -19,7 +19,7 @@ def _read_toml(path):
 
 
 def load_taxonomy():
-    """Grup anahtarı → {'id': int, 'title': str}"""
+    """keyword in group → {'id': int, 'title': str}"""
     return _read_toml(DATASETS_DIR / "taxonomy.toml")["groups"]
 
 
@@ -30,29 +30,29 @@ def list_datasets():
 def load_dataset(name):
     path = DATASETS_DIR / f"{name}.toml"
     if not path.exists():
-        raise ValueError(f"Bilinmeyen dataset: {name!r}. Mevcut: {', '.join(list_datasets())}")
+        raise ValueError(f"Unknown dataset: {name!r}. Available: {', '.join(list_datasets())}")
     cfg = _read_toml(path)
     cfg["name"] = name
     groups = load_taxonomy()
     unknown = sorted({g for g in cfg.get("labels", {}).values() if g not in groups})
     if unknown:
-        raise ValueError(f"{path.name}: taxonomy.toml'da olmayan grup(lar): {', '.join(unknown)}")
+        raise ValueError(f"{path.name}: Groups not found in taxonomy.toml: {', '.join(unknown)}")
     return cfg
 
 
 def label_group_ids(cfg):
-    """Ham etiket → grup id (normal = -1)."""
+    """Label → grup id (normal = -1)."""
     groups = load_taxonomy()
     return {label: groups[g]["id"] for label, g in cfg.get("labels", {}).items()}
 
 
 def group_titles():
-    """Saldırı grup id → başlık (normal hariç)."""
+    """Attack group id → title (normal except)."""
     return {g["id"]: g["title"] for g in load_taxonomy().values() if g["id"] >= 0}
 
 
 def normalize_labels(labels, cfg):
-    """pandas Series'teki etiketlere config'teki düzeltmeleri uygular."""
+    """Applies corrections from config to labels in a pandas Series."""
     out = labels.astype(str)
     for old, new in cfg.get("label_normalize", {}).get("replace", []):
         out = out.str.replace(old, new, regex=False)
@@ -117,7 +117,7 @@ def detect_dataset(filenames, columns, read_label_column):
 
 
 def generic_config(label_column):
-    """Kayıtlı olmayan bir dataset için boş eşlemeli geçici config."""
+    """Unknown dataset."""
     return {
         "name": "_bilinmeyen",
         "title": "Bilinmeyen dataset",

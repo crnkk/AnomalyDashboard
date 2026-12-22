@@ -1,104 +1,121 @@
-# Anomali Tespit Pipeline
+# Hiyerarşik Saldırı Tespiti ve Dağılım Kayması — CIC-IDS2017
 
-Ağ trafiği datasetleri üzerinde iki aşamalı (binary → saldırı grubu) anomali tespiti için
-veri hazırlama adımlarını gösteren Streamlit dashboard'u: yükleme, temizleme, etiketleme,
-dengesizlik (imbalance) analizi ve paralel NN için feature gruplandırma.
+Ağ trafiğinde **iki aşamalı ("iki elek") saldırı tespiti** için veri hazırlama ve analiz
+dashboard'u (Streamlit, TR / EN arayüz).
 
-Şu an desteklenen dataset: **CIC-IDS2017**. Yapı, karşılaştırma için başka datasetlerin
-eklenebileceği şekilde kuruldu (bkz. [Yeni dataset eklemek](#yeni-dataset-eklemek)).
+- **1. elek:** tüm trafik → normal mi, anomali mi? (binary)
+- **2. elek:** yalnızca anomaliler → 5 saldırı grubundan hangisi? (multi-class)
+- **İnanç filtresi:** güveni düşük kararlar (max p < 0.60) manuel incelemeye gider.
 
-## Kurulum
+Ayrıca şu soruyu inceler: **Etiketlerin bilinmediği canlı ortamda modelin kararlarına
+güvenebilir miyiz?** (bkz. [Dağılım kayması](#dağılım-kayması))
+
+> **Durum:** Veri hattı ve dağılım kayması analizi çalışıyor. Model (Paralel NN + Seri NN)
+> tasarım aşamasında; henüz model metriği yok.
+
+## Veri
+
+[CIC-IDS2017](https://www.unb.ca/cic/datasets/ids-2017.html): 5 günde kaydedilmiş
+2.830.743 ağ akışı, 78 özellik, 15 etiket. Kayıtların %80'i normal trafik.
+Repoda küçük bir tabakalı örnek (~14 bin satır) bulunur; tam veri
+`scripts/download_data.py` ile indirilir.
+
+## Pipeline
+
+| Sekme | Ne yapar |
+|---|---|
+| 📂 Veri Yükleme | CSV / ZIP / Kaggle linki; dataset tespiti, SHA-256 doğrulama |
+| 🧹 Temizleme | `inf` / `NaN` içeren satırları atar, feature bazında raporlar |
+| 🏷️ Etiketleme | `binary_label` (0/1) ve `multi_label` (5 saldırı grubu) |
+| ⚖️ Imbalance | Class weight'ler ve SMOTE kararı |
+| 📊 Feature Grupları | 78 özellik → Paralel NN için 4 giriş (Flow, Packet, Time, Flags) |
+| 🔀 Dağılım Kayması | Etiket kullanmadan, günler arası veri farkını ölçer |
+
+## Öne çıkan bulgular
+
+**Sınıf dengesizliği.** Nadir sınıflarda yalnızca class weight kullanmak eğitimi bozar:
+DoS Hulk (231.073 örnek) = 1 alınırsa Heartbleed'in (11 örnek) ağırlığı ×21.007 olur.
+Bu yüzden karar kuralı:
+
+| Örnek sayısı | Strateji |
+|---|---|
+| < 50 | SMOTE zorunlu (en az 2.000 örneğe) |
+| 50 – 2.000 | SMOTE + class weight |
+| ≥ 2.000 | class weight |
+
+### Dağılım kayması
+
+Simülasyon: model **Pazartesi** (yalnızca normal trafik) verisiyle eğitilmiş, sonraki günler
+"canlı" trafik gibi düşünülür. Her özellik için Pazartesi ile diğer gün arasındaki fark
+**Kolmogorov-Smirnov (KS)** istatistiğiyle, etiket kullanılmadan ölçülür. Referans,
+kendi içinde ikiye bölünerek bir **gürültü tabanı** elde edilir. Fikir: SafeML
+(Aslansefat vd., 2020).
+
+Örnek veride ortalama KS (Pazartesi referans):
+
+| Gün | Yalnızca normal trafik | Tüm trafik |
+|---|---:|---:|
+| Gürültü tabanı | 0.019 | 0.019 |
+| Çarşamba (DoS) | 0.024 | **0.135** |
+| Perşembe öğleden sonra | **0.099** | 0.093 |
+| Cuma sabah (Bot) | 0.033 | 0.032 |
+| Cuma öğleden sonra (PortScan) | 0.038 | **0.253** |
+| Cuma öğleden sonra (DDoS) | **0.147** | **0.252** |
+
+- Yoğun saldırı günleri etiket görülmeden kayma olarak ortaya çıkıyor.
+- Normal trafiğin kendisi de günden güne kayıyor; bu günlerde yanlış alarm riski artar.
+- Nadir saldırılar (Bot, trafiğin ~%1'i) ortalama kaymada görünmüyor.
+
+Kayma, modelin hata yapacağını kanıtlamaz; yalnızca verinin eğitimdekinden farklı
+olduğunu gösterir. Bu sayılar örnek veriden alınmıştır.
+
+📈 Grafikler ve ayrıntılı tablolar: [docs/drift/drift.md](docs/drift/drift.md)
+
+## Çalıştırma
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-```
-
-## Veri
-
-Repoda her dataset için yalnızca küçük bir **örnek veri** bulunur (`data/sample/<dataset>/`).
-CIC-IDS2017 örneği ~14 bin satır, ~5 MB'tır; her etiketten orantılı satır içerir ve nadir
-sınıflar (Heartbleed, Infiltration, SQL Injection) eksiksiz tutulmuştur.
-
-**Tam veri** config'te tanımlı kaynaktan indirilir (CIC-IDS2017 için Kaggle, hesap gerekmez):
-
-```bash
-python scripts/download_data.py cicids2017
-```
-
-Script arşivi indirir, `data/raw/cicids2017/` altına açar ve her dosyayı boyut ve SHA-256 ile
-doğrular. Dosyalar zaten varsa ve doğruysa tekrar indirmez.
-
-Örnek veriyi tam veriden yeniden üretmek için: `python scripts/make_sample.py cicids2017`
-
-## Çalıştırma
-
-```bash
 streamlit run anomali.py
 ```
 
-Komutu proje klasöründen çalıştırın (`.streamlit/config.toml` ayarları buradan okunur).
+Sol panelden `data/sample/cicids2017/` içindeki CSV'leri yükleyin, sonra sekmeleri
+sırayla çalıştırın.
 
-Uygulama boş açılır; veri her oturumda kullanıcı tarafından yüklenir. Kenar çubuğunda iki
-kaynak var, ikisinde de altta analize alınacak CSV'ler seçilir (aynı anda en fazla 10):
-
-| Kaynak | Ne zaman |
-|---|---|
-| ⬆️ Dosya yükle (CSV / ZIP) | Bilgisayardaki dosyalar, dosya başına 1 GB'a kadar. ZIP diskte açılır. |
-| 🔗 Kaggle linki / URL | Büyük veriler: dosyayı sunucu doğrudan indirir, tarayıcıdan geçmez, boyut sınırı yoktur. |
-
-Yüklenen ya da indirilen dosyanın hangi datasete ait olduğu dosya adı, sütunlar ve etiketlerden
-otomatik bulunur. Tanınmazsa etiket sütunu tahmin edilir ve eşlenmemiş etiketler listelenir.
-Yüklenen/indirilen dosyalar `data/uploads/` altında tutulur (git'e eklenmez), aynı dosya
-ikinci kez işlenmez.
-
-## Klasör yapısı
+## Dosyalar
 
 ```
-anomali.py                 Streamlit dashboard
-registry.py                datasets/*.toml dosyalarını okur, veri klasörlerini bulur
-ingest.py                  İndirme, ZIP açma, yüklenen dosyaları diske alma
-datasets/taxonomy.toml     Ortak saldırı grupları (tüm datasetler bunlara eşlenir)
-datasets/cicids2017.toml   CIC-IDS2017: kaynak, dosyalar, hash'ler, etiket eşlemesi
-scripts/download_data.py   Bir datasetin ham dosyalarını indirir ve doğrular
-scripts/make_sample.py     Tam veriden tabakalı örnek üretir
-data/sample/<dataset>/     Örnek veri (repoda)
-data/raw/<dataset>/        Tam veri (indirilir, git'e eklenmez)
+anomali.py        Streamlit dashboard
+drift.py          Dağılım kayması hesapları (KS, Wasserstein, gürültü tabanı)
+i18n.py           Arayüz metinleri (TR / EN)
+registry.py       Dataset config'leri ve dataset tespiti
+ingest.py         İndirme, ZIP açma, doğrulama
+datasets/         Dataset tanımları (.toml) ve ortak saldırı grupları
+scripts/          Veri indirme ve örnek veri üretme
+data/sample/      Örnek veri
 ```
 
-## Yeni dataset eklemek
+## Sınırlılıklar
 
-1. `datasets/<ad>.toml` dosyasını `cicids2017.toml` örneğine göre yazın:
-   - `[source]`: `type = "kaggle"` + `ref`, ya da `type = "url"` + `url` (zip ya da tek dosya)
-   - `[files."<dosya adı>"]`: her dosya için `segment` ve `title` (`bytes`/`sha256` isteğe bağlı)
-   - `[labels]`: her ham etiketi `taxonomy.toml`'daki bir gruba eşleyin
-2. `python scripts/download_data.py <ad>` ile indirin. Hash vermediyseniz script değerleri
-   yazdırır; config'e eklerseniz sonraki indirmeler doğrulanır.
-3. `python scripts/make_sample.py <ad>` ile örnek veriyi üretin.
-4. Dashboard'da Etiketleme sekmesi eşlenmemiş etiket kalırsa listeler.
+- Model ve model metrikleri henüz yok.
+- CIC-IDS2017 laboratuvarda üretilmiş trafiktir; dağılım kayması analizi bir simülasyondur.
+- Her saldırı türü belli bir günde kaydedildi; rastgele bölme yerine gün bazlı bölme de denenmeli.
 
-Yeni dataset mevcut gruplara uymayan bir saldırı türü getirirse `taxonomy.toml`'a yeni grup
-ekleyin. Mevcut grupların `id`'lerini değiştirmeyin, sıradaki boş `id`'yi kullanın.
+## Yol haritası
 
-## Analiz
-<img src="docs/img/a.png" width="600" alt="upload_data">
-<img src="docs/img/b.png" width="600" alt="data_distribution">
-<img src="docs/img/c.png" width="600" alt="clean_data">
-<img src="docs/img/f.png" width="600" alt="class_distrib">
-<img src="docs/img/g.png" width="600" alt="imbalance">
-<img src="docs/img/h.png" width="600" alt="feature_group1">
-<img src="docs/img/j.png" width="600" alt="feature_group2">
-<img src="docs/img/k.png" width="600" alt="feature_group3">
+- [ ] Train / test bölmesi, ölçekleme, SMOTE (yalnızca train üzerinde)
+- [ ] Stage 1 Paralel NN ve Stage 2 Seri NN, inanç filtresi
+- [ ] Kaymanın hatayı öngörüp öngörmediğinin kontrolü (kayma ve gerçek hata, gün bazında)
+- [ ] Sınıf bazlı precision / recall / F1, PR-AUC
+- [ ] İkinci dataset (UNSW-NB15) ile karşılaştırma
 
-## Notlar
+## Kaynaklar
 
-- CIC-IDS2017'de "Web Attack – Brute Force" gibi etiketlerdeki tire, dağıtıma göre bozuk
-  karakter olarak gelir (`\x96` ya da `�`). Config'teki `[label_normalize]` ile `-` yapılır.
+- Sharafaldin, I., Lashkari, A. H., Ghorbani, A. A. *Toward Generating a New Intrusion Detection
+  Dataset and Intrusion Traffic Characterization.* ICISSP 2018.
+- Aslansefat, K., Sorokos, I., Whiting, D., Tavakoli Kolagari, R., Papadopoulos, Y. *SafeML: Safety
+  Monitoring of Machine Learning Classifiers through Statistical Difference Measures.* IMBSA 2020.
+- Chawla, N. V. et al. *SMOTE: Synthetic Minority Over-sampling Technique.* JAIR 16, 2002.
 
-## Kaynak
-
-- CIC-IDS2017: Canadian Institute for Cybersecurity, University of New Brunswick —
-  <https://www.unb.ca/cic/datasets/ids-2017.html>
-- Kullanılan Kaggle kopyası (MachineLearningCVE CSV'leri):
-  <https://www.kaggle.com/datasets/chethuhn/network-intrusion-dataset>
+Veri seti bu repoya ait değildir; eğitim ve portfolyo amacıyla kullanılmıştır.
