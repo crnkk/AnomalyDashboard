@@ -1,7 +1,5 @@
 # Dağılım kayması — CIC-IDS2017
 
-> Bu sayfa `scripts/drift_report.py` ile üretildi (2026-12-22, repodaki tabakalı örnek veri, 14,409 satır).
-> Elle düzenlemeyin; yeniden üretmek için: `python scripts/drift_report.py cicids2017`
 
 **Soru:** Etiketlerin bilinmediği canlı ortamda modelin kararlarına güvenebilir miyiz?
 
